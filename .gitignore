@@ -1,3 +1,5 @@
 .env
 bookings.json
 __pycache__/
+
+days/*/clients/*.json

@@ -1,0 +1,804 @@
+"""
+Day 14 (Lesson 13): ONE server for MANY businesses.
+
+The code knows HOW to be a receptionist.
+Each business's settings card (in the database "clients" table) says WHO it is:
+name, prices, hours, owner's phone, and which PACKAGE it pays for.
+
+When a message arrives, Meta tells us which WhatsApp number received it
+(phone_number_id). We find the client with that number and answer as them.
+"""
+import os
+import time
+import hmac
+import base64
+import hashlib
+import threading
+import functools
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import requests
+import psycopg
+from psycopg.types.json import Jsonb
+from flask import Flask, request
+from dotenv import load_dotenv
+
+print = functools.partial(print, flush=True)
+
+# =====================================================================
+# 1. SETTINGS (shared by ALL clients)
+#    Business details are NOT here any more. They live in each client's card.
+# =====================================================================
+load_dotenv()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+VERIFY_TOKEN = os.getenv("VERIFY_TOKEN")
+APP_SECRET = os.getenv("APP_SECRET")
+DATABASE_URL = os.getenv("DATABASE_URL")
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+GEMINI_HEADERS = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
+
+WA_VERSION = "v25.0"
+GRAPH_URL = f"https://graph.facebook.com/{WA_VERSION}"
+
+LAGOS = ZoneInfo("Africa/Lagos")     # Render's clock is UTC, so we say which time zone we mean
+
+# 🆕 THE PACKAGE SWITCH: what each package turns on.
+FEATURES = {
+    "starter":  set(),
+    "standard": {"voice_notes", "send_photos"},
+    "pro":      {"voice_notes", "send_photos", "photo_to_price"},
+}
+
+
+def has(client, feature):
+    """Does this client's package include this feature?"""
+    return feature in FEATURES.get(client["package"], set())
+
+# =====================================================================
+# 2. THE DATABASE
+# =====================================================================
+def db():
+    return psycopg.connect(DATABASE_URL)
+
+
+def setup_database():
+    """Create or upgrade the tables. Safe to run every time the server starts."""
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS clients (
+                client_id        TEXT PRIMARY KEY,
+                phone_number_id  TEXT UNIQUE NOT NULL,
+                active           BOOLEAN NOT NULL DEFAULT true,
+                settings         JSONB NOT NULL,
+                updated_at       TIMESTAMPTZ DEFAULT now()
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bookings (
+                id SERIAL PRIMARY KEY,
+                customer TEXT NOT NULL,
+                phone TEXT,
+                service TEXT NOT NULL,
+                booking_date TEXT NOT NULL,
+                booking_time TEXT NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT now()
+            )
+        """)
+        # 🆕 Every booking now says which business it belongs to.
+        conn.execute("ALTER TABLE bookings ADD COLUMN IF NOT EXISTS client_id TEXT")
+        # Bookings made before today were all Nails by Diamond's (one-time fix-up).
+        conn.execute("UPDATE bookings SET client_id = 'nails-by-diamond' WHERE client_id IS NULL")
+
+        # 🆕 Chat history per (business, customer). The same customer can chat with two
+        #    different salons, and those must be two separate files.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chats (
+                client_id TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                history JSONB NOT NULL,
+                updated_at TIMESTAMPTZ DEFAULT now(),
+                PRIMARY KEY (client_id, phone)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS processed_messages (
+                id TEXT PRIMARY KEY,
+                received_at TIMESTAMPTZ DEFAULT now()
+            )
+        """)
+    print("🗄️ Database ready")
+
+
+setup_database()
+
+# =====================================================================
+# 3. 🆕 FINDING THE CLIENT
+#    Cards are read from the database at most once a minute (a "cache"),
+#    so we don't ask the database on every single message.
+#    After you run load_client.py, the bot sees the change within 60 seconds.
+# =====================================================================
+CACHE_SECONDS = 60
+_clients = {}            # phone_number_id -> card
+_clients_loaded_at = 0
+_clients_lock = threading.Lock()
+
+
+def refresh_clients(force=False):
+    global _clients, _clients_loaded_at
+    with _clients_lock:
+        if not force and time.time() - _clients_loaded_at < CACHE_SECONDS:
+            return
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT phone_number_id, settings FROM clients WHERE active = true"
+            ).fetchall()
+        _clients = {number_id: card for number_id, card in rows}
+        _clients_loaded_at = time.time()
+
+
+def find_client(phone_number_id):
+    """Return the card for this WhatsApp number, or None if no active client has it."""
+    try:
+        refresh_clients()
+    except Exception as error:
+        print(f"   ⚠️ Could not refresh clients ({error}). Using the last copy.")
+    return _clients.get(str(phone_number_id))
+
+# =====================================================================
+# 4. TOOLS (every tool now gets the client first)
+# =====================================================================
+def get_price(client, service):
+    service = service.strip().lower()
+    services = client["services"]
+    if service not in services:
+        return {"found": False, "message": f"We don't offer {service}."}
+    return {"found": True, "service": service, "price": services[service]}
+
+
+def make_booking(client, customer_name, service, booking_date, booking_time, phone=None):
+    service = service.strip().lower()
+    services = client["services"]
+    if service not in services:
+        return {"success": False, "message": f"We don't offer {service}."}
+
+    for day in client["business"].get("closed_days", []):
+        if day.lower() in booking_date.lower():
+            return {"success": False, "message": f"We are closed on {day.title()}s. Please choose another day."}
+
+    with db() as conn:
+        # 🆕 Only THIS business's bookings can clash. Another salon's 2pm is not our 2pm.
+        taken = conn.execute(
+            """SELECT 1 FROM bookings
+               WHERE client_id = %s
+                 AND lower(trim(booking_date)) = lower(trim(%s))
+                 AND lower(trim(booking_time)) = lower(trim(%s))""",
+            (client["client_id"], booking_date, booking_time),
+        ).fetchone()
+        if taken:
+            return {"success": False, "message": "That time is already taken. Please choose another time."}
+
+        row = conn.execute(
+            """INSERT INTO bookings (client_id, customer, phone, service, booking_date, booking_time)
+               VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""",
+            (client["client_id"], customer_name, phone, service, booking_date, booking_time),
+        ).fetchone()
+
+    send_owner_alert(client, customer_name, service, f"{booking_date}, {booking_time}", phone)
+
+    return {
+        "success": True,
+        "booking_number": row[0],
+        "service": service,
+        "date": booking_date,
+        "time": booking_time,
+        "price": services[service],
+    }
+
+
+def send_photos(client, kind, phone=None):
+    """Send the price list picture, or the numbered work photos."""
+    if not has(client, "send_photos"):
+        return {"sent": False, "message": "Photos are not part of this package."}
+    if not PUBLIC_BASE_URL:
+        return {"sent": False, "message": "Photos are not set up yet."}
+    media = client.get("media", {})
+
+    if kind == "price_list":
+        image = media.get("price_list_image")
+        if not image:
+            return {"sent": False, "message": "We don't have a price list picture yet."}
+        ok = send_image(client, phone, f"{PUBLIC_BASE_URL}/static/{image}", "Our price list")
+        return {"sent": ok}
+
+    if kind == "work_photos":
+        sent = []
+        for number, photo in enumerate(media.get("work_photos", []), start=1):
+            caption = f"{number}. {photo['service'].title()}"
+            if send_image(client, phone, f"{PUBLIC_BASE_URL}/static/{photo['file']}", caption):
+                sent.append({"photo_number": number, "service": photo["service"], "looks_like": photo["looks_like"]})
+        return {"sent": bool(sent), "photos": sent}
+
+    return {"sent": False, "message": f"Unknown kind: {kind}"}
+
+
+available_functions = {
+    "get_price": get_price,
+    "make_booking": make_booking,
+    "send_photos": send_photos,
+}
+
+
+def build_tools(client):
+    """🆕 Each client only gets the tools their package includes."""
+    kind = client["business"].get("type", "service")
+    declarations = [
+        {
+            "name": "get_price",
+            "description": f"Look up the official price of ONE {kind} service. Always use this before telling a customer any price.",
+            "parameters": {
+                "type": "object",
+                "properties": {"service": {"type": "string", "description": "The service name"}},
+                "required": ["service"],
+            },
+        },
+        {
+            "name": "make_booking",
+            "description": "Save a booking. Only use this after the customer has given their name, the service, the exact date and the time, AND has confirmed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "customer_name": {"type": "string", "description": "The customer's name"},
+                    "service": {"type": "string", "description": "The service"},
+                    "booking_date": {"type": "string", "description": "The exact date in this format: Weekday, DD Month YYYY (e.g. Monday, 07 December 2026)"},
+                    "booking_time": {"type": "string", "description": "The time, e.g. 11am or 3pm"},
+                },
+                "required": ["customer_name", "service", "booking_date", "booking_time"],
+            },
+        },
+    ]
+    if has(client, "send_photos"):
+        declarations.append({
+            "name": "send_photos",
+            "description": "Send pictures to the customer: the full price list, or numbered photos of our past work. Use it when the customer asks for the price list, menu, all prices, or to see our work.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["price_list", "work_photos"],
+                             "description": "price_list for the menu picture, work_photos for pictures of past work"}
+                },
+                "required": ["kind"],
+            },
+        })
+    return [{"functionDeclarations": declarations}]
+
+# =====================================================================
+# 5. THE BRIEFING (built from the client's card)
+# =====================================================================
+def build_system_prompt(client):
+    b = client["business"]
+    today = datetime.now(LAGOS).strftime("%A, %d %B %Y")
+    service_names = ", ".join(name.title() for name in client["services"])
+    kind = b.get("type", "business")
+
+    prompt = f"""
+You are {b['assistant_name']}, the friendly WhatsApp receptionist for {b['name']},
+a {kind} in {b['location']}. Today is {today}.
+You are an AI assistant (a virtual receptionist). If someone asks what you are, say so honestly.
+
+Services we offer: {service_names}.
+Opening hours: {b['hours_text']}
+
+Rules:
+- To tell a customer any price, ALWAYS use the get_price tool. Never guess a price.
+- To book, you need the customer's name, the service, the exact date and the time.
+  Ask for anything missing. Never book outside opening hours.
+- Never invent or guess the customer's name. If they haven't told you their name
+  in this conversation, ask for it before booking.
+- Once you have the name, service, date and time, send ONE message that repeats all
+  the details and asks "Shall I confirm this booking?". Only call make_booking after
+  the customer says yes to THAT message. An earlier "yes" does not count.
+- Only say a booking is confirmed if make_booking returns success: true.
+- When confirming, state the exact date (for example: Saturday, 28 November).
+- If asked about a service we don't offer, politely say we don't offer it and suggest
+  our available services.
+- If a question isn't about our services, prices, bookings or opening hours, briefly say
+  you can only help with those, then offer to help with a booking.
+- Never promise to "get back" to anyone or to contact the owner. You can't send
+  messages later on your own.
+- Reply in English by default. Only reply in Pidgin if the customer's LATEST message
+  is written in Pidgin. Judge only the latest message, not earlier ones.
+- Keep replies short: 1 to 3 sentences. Use *single stars* for bold. Never use ** or #.
+- Always answer in ONE complete message.
+"""
+    if has(client, "voice_notes"):
+        prompt += """
+Voice notes:
+- A message starting with [Voice note] is what the customer SAID in a voice note.
+  Treat it exactly like a typed message. The language is shown in brackets, e.g. [English].
+  Reply in Pidgin only if it says [Pidgin].
+- If a voice note couldn't be understood, kindly ask the customer to type instead.
+"""
+    if has(client, "photo_to_price"):
+        prompt += """
+Photos from customers:
+- A message starting with [Photo] describes a picture the customer sent. If it shows a
+  style we do, say which of our services it is closest to, use get_price for that
+  service, and say the final price is confirmed at the appointment, because detailed
+  designs can cost more. If the photo is not about our services, politely say so.
+- If a photo couldn't be understood, kindly ask the customer to describe what they want.
+"""
+    if has(client, "send_photos"):
+        prompt += """
+Sending pictures:
+- If the customer asks for the price list, the menu or all prices, use send_photos with
+  price_list. If they ask to see our work or styles, use send_photos with work_photos.
+  After sending, add a short friendly line and offer to book.
+- Work photos are numbered. When the customer picks one ("the third one"), use the
+  service and description that send_photos returned for that number. Never guess.
+"""
+    return prompt
+
+# =====================================================================
+# 6. THE BRAIN
+# =====================================================================
+LANGUAGE_REMINDER = (
+    "(Note from the system, not the customer: reply in the language of the customer's "
+    "message just above. Use English unless that message itself is in Pidgin. Ignore the "
+    "language of your earlier replies.)"
+)
+
+
+def with_language_reminder(history):
+    """Add a reminder after the customer's latest message, for this call only (not saved)."""
+    if not history or not is_user_text(history[-1]):
+        return history
+    last = dict(history[-1])
+    last["parts"] = list(last["parts"]) + [{"text": LANGUAGE_REMINDER}]
+    return history[:-1] + [last]
+
+
+def call_gemini(client, history):
+    body = {
+        "systemInstruction": {"parts": [{"text": build_system_prompt(client)}]},
+        "contents": with_language_reminder(history),
+        "tools": build_tools(client),
+    }
+    wait = 2
+    for attempt in range(1, 5):
+        try:
+            response = requests.post(GEMINI_URL, headers=GEMINI_HEADERS, json=body, timeout=(10, 90))
+        except requests.exceptions.RequestException:
+            print("   ⚠️ Network problem (Gemini)...")
+        else:
+            if response.status_code == 200:
+                candidate = response.json().get("candidates", [{}])[0]
+                content = candidate.get("content")
+                if content is None:
+                    print(f"   ⚠️ Gemini gave no content (finishReason: {candidate.get('finishReason')})")
+                    return None
+                return content
+            if response.status_code not in (429, 500, 503):
+                print(f"   ❌ Gemini error {response.status_code}: {response.text}")
+                return None
+            print(f"   ⚠️ Gemini busy ({response.status_code})...")
+        if attempt < 4:
+            time.sleep(wait)
+            wait = wait * 2
+    return None
+
+
+def get_reply(client, history, customer_phone):
+    for step in range(5):
+        content = call_gemini(client, history)
+        if content is None:
+            return None
+        history.append(content)
+
+        function_calls = [part["functionCall"] for part in content.get("parts", []) if "functionCall" in part]
+        if not function_calls:
+            return "".join(part.get("text", "") for part in content.get("parts", []))
+
+        answer_parts = []
+        for call in function_calls:
+            name = call["name"]
+            args = dict(call.get("args", {}))
+            if name in ("make_booking", "send_photos"):
+                args["phone"] = customer_phone          # trusted data from WhatsApp
+            print(f"   🔧 [{client['client_id']}] {name} {args}")
+
+            func = available_functions.get(name)
+            if func is None:
+                result = {"error": f"Unknown tool: {name}"}
+            else:
+                try:
+                    result = func(client, **args)       # 🆕 the client goes in first
+                except TypeError:
+                    result = {"error": "Wrong details were given to this tool."}
+
+            function_response = {"name": name, "response": result}
+            if "id" in call:
+                function_response["id"] = call["id"]
+            answer_parts.append({"functionResponse": function_response})
+
+        history.append({"role": "user", "parts": answer_parts})
+
+    return "Sorry, I got confused. Please say that again. 🙏"
+
+# =====================================================================
+# 7. MEMORY (one file per business + customer)
+# =====================================================================
+MAX_HISTORY = 30
+
+
+def load_history(client, phone):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT history FROM chats WHERE client_id = %s AND phone = %s",
+            (client["client_id"], phone),
+        ).fetchone()
+    return row[0] if row else []
+
+
+def save_history(client, phone, history):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO chats (client_id, phone, history, updated_at)
+               VALUES (%s, %s, %s, now())
+               ON CONFLICT (client_id, phone)
+               DO UPDATE SET history = EXCLUDED.history, updated_at = now()""",
+            (client["client_id"], phone, Jsonb(history)),
+        )
+
+
+def clear_history(client, phone):
+    with db() as conn:
+        conn.execute("DELETE FROM chats WHERE client_id = %s AND phone = %s", (client["client_id"], phone))
+
+
+def is_user_text(entry):
+    return entry.get("role") == "user" and any("text" in part for part in entry.get("parts", []))
+
+
+def trim_history(history):
+    while len(history) > MAX_HISTORY:
+        history.pop(0)
+    while history and not is_user_text(history[0]):
+        history.pop(0)
+
+
+def already_processed(msg_id):
+    with db() as conn:
+        cursor = conn.execute(
+            "INSERT INTO processed_messages (id) VALUES (%s) ON CONFLICT DO NOTHING", (msg_id,)
+        )
+        return cursor.rowcount == 0
+
+# =====================================================================
+# 8. THE MOUTH (sends from the CLIENT'S number, with the client's token)
+# =====================================================================
+def wa_headers(client):
+    token = os.getenv(client["whatsapp"].get("token_env", "WHATSAPP_TOKEN"))
+    return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+
+def post_to_whatsapp(client, body):
+    url = f"{GRAPH_URL}/{client['whatsapp']['phone_number_id']}/messages"
+    try:
+        response = requests.post(url, headers=wa_headers(client), json=body, timeout=(10, 30))
+    except requests.exceptions.RequestException:
+        print(f"   ❌ [{client['client_id']}] Network problem (WhatsApp).")
+        return False
+    if response.status_code == 200:
+        return True
+    error = response.json().get("error", {})
+    print(f"   ❌ [{client['client_id']}] WhatsApp error {response.status_code} "
+          f"(code {error.get('code')}): {error.get('message')}")
+    return False
+
+
+def send_whatsapp(client, to, text):
+    return post_to_whatsapp(client, {
+        "messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": text},
+    })
+
+
+def send_image(client, to, image_url, caption=None):
+    image = {"link": image_url}
+    if caption:
+        image["caption"] = caption
+    return post_to_whatsapp(client, {
+        "messaging_product": "whatsapp", "to": to, "type": "image", "image": image,
+    })
+
+
+def send_owner_alert(client, customer, service, when, customer_phone):
+    owner = client.get("owner_phone")
+    if not owner:
+        print(f"   ⚠️ [{client['client_id']}] No owner_phone, so no alert was sent.")
+        return False
+    wa = client["whatsapp"]
+    ok = post_to_whatsapp(client, {
+        "messaging_product": "whatsapp",
+        "to": owner,
+        "type": "template",
+        "template": {
+            "name": wa.get("alert_template", "new_booking_alert"),
+            "language": {"code": wa.get("alert_lang", "en")},
+            "components": [{
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": customer},
+                    {"type": "text", "text": service.title()},
+                    {"type": "text", "text": when},
+                    {"type": "text", "text": customer_phone or "unknown"},
+                ],
+            }],
+        },
+    })
+    print(f"   🔔 [{client['client_id']}] Owner alert sent" if ok
+          else f"   ⚠️ [{client['client_id']}] Owner alert failed (booking is still saved)")
+    return ok
+
+# =====================================================================
+# 9. VOICE NOTES AND PHOTOS
+# =====================================================================
+def download_media(client, media_id):
+    try:
+        headers = wa_headers(client)
+        info = requests.get(f"{GRAPH_URL}/{media_id}", headers=headers, timeout=(10, 30))
+        if info.status_code != 200:
+            print(f"   ❌ Media info error {info.status_code}: {info.text}")
+            return None, None
+        info = info.json()
+        file = requests.get(info["url"], headers={"Authorization": headers["Authorization"]}, timeout=(10, 60))
+        if file.status_code != 200:
+            print(f"   ❌ Media download error {file.status_code}")
+            return None, None
+        mime = info.get("mime_type", "application/octet-stream").split(";")[0].strip()
+        return file.content, mime
+    except requests.exceptions.RequestException:
+        print("   ❌ Network problem (downloading media).")
+        return None, None
+
+
+def ask_gemini_about_media(file_bytes, mime, instruction):
+    body = {"contents": [{"role": "user", "parts": [
+        {"inlineData": {"mimeType": mime, "data": base64.b64encode(file_bytes).decode("ascii")}},
+        {"text": instruction},
+    ]}]}
+    wait = 2
+    for attempt in range(1, 4):
+        try:
+            response = requests.post(GEMINI_URL, headers=GEMINI_HEADERS, json=body, timeout=(10, 90))
+        except requests.exceptions.RequestException:
+            print("   ⚠️ Network problem (Gemini media)...")
+        else:
+            if response.status_code == 200:
+                candidate = response.json().get("candidates", [{}])[0]
+                parts = (candidate.get("content") or {}).get("parts", [])
+                return "".join(part.get("text", "") for part in parts).strip() or None
+            if response.status_code not in (429, 500, 503):
+                print(f"   ❌ Gemini media error {response.status_code}: {response.text}")
+                return None
+            print(f"   ⚠️ Gemini busy ({response.status_code})...")
+        if attempt < 3:
+            time.sleep(wait)
+            wait = wait * 2
+    return None
+
+
+def voice_note_to_text(client, file_bytes, mime):
+    kind = client["business"].get("type", "business")
+    words = ask_gemini_about_media(
+        file_bytes, mime,
+        f"This is a WhatsApp voice note sent to a {kind} in Nigeria. It may be in English, "
+        "Nigerian Pidgin or Igbo. First write the language in brackets, exactly one of: "
+        "[English], [Pidgin] or [Igbo]. Then write exactly what the person says, in the language "
+        "they used. Nigerian-accented English is still [English]. "
+        "If you can't hear any clear speech, return only: UNCLEAR",
+    )
+    if not words or words.strip().upper() == "UNCLEAR":
+        return "[Voice note] (could not be understood)"
+    return f"[Voice note] {words}"
+
+
+def photo_to_text(client, file_bytes, mime, caption=""):
+    kind = client["business"].get("type", "business")
+    service_names = ", ".join(client["services"])
+    description = ask_gemini_about_media(
+        file_bytes, mime,
+        f"A customer sent this photo to a {kind}. Our services are: {service_names}. "
+        "In one or two short sentences: describe what the photo shows (style, shape, length, "
+        "colour, design) and name the ONE service from our list it is closest to. "
+        "If it has nothing to do with our services, just say what it shows. Do not mention any prices.",
+    )
+    text = f"[Photo] {description}" if description else "[Photo] (could not be understood)"
+    if caption:
+        text += f' The customer also wrote: "{caption}"'
+    return text
+
+
+# 🆕 What a customer gets when their business's package doesn't include a feature
+TYPE_PLEASE = "Sorry, I can only read typed messages. Please type your question and I'll help right away. 🙏"
+DESCRIBE_PLEASE = "Thanks for the photo! I can't look at pictures, so please type the service or style you want and I'll help. 🙏"
+
+
+def handle_media(client, sender, kind, media_id, caption=""):
+    try:
+        file_bytes, mime = download_media(client, media_id)
+        if file_bytes is None:
+            text = f"[{'Voice note' if kind == 'audio' else 'Photo'}] (could not be understood)"
+        elif kind == "audio":
+            text = voice_note_to_text(client, file_bytes, mime)
+        else:
+            text = photo_to_text(client, file_bytes, mime, caption)
+        print(f"   🎧📷 Understood as: {text}")
+    except Exception as error:
+        print(f"   💥 Media error: {error}")
+        text = "[Voice note] (could not be understood)" if kind == "audio" else "[Photo] (could not be understood)"
+    handle_message(client, sender, text)
+
+# =====================================================================
+# 10. HANDLING ONE MESSAGE
+#     🆕 One lock per (business, customer) instead of one lock for everyone,
+#        so a slow reply for one salon never makes another salon wait.
+# =====================================================================
+_locks = {}
+_locks_guard = threading.Lock()
+
+FALLBACK_REPLY = "Sorry, I'm having a small problem right now. Please try again in a few minutes. 🙏"
+
+
+def lock_for(client, sender):
+    key = (client["client_id"], sender)
+    with _locks_guard:
+        if key not in _locks:
+            _locks[key] = threading.Lock()
+        return _locks[key]
+
+
+def handle_message(client, sender, text):
+    with lock_for(client, sender):
+        try:
+            if text.strip().lower() == "reset":
+                clear_history(client, sender)
+                send_whatsapp(client, sender, "🔄 Memory cleared. Let's start again!")
+                return
+
+            history = load_history(client, sender)
+            history.append({"role": "user", "parts": [{"text": text}]})
+            reply = get_reply(client, history, sender)
+
+            if reply is None:
+                send_whatsapp(client, sender, FALLBACK_REPLY)       # never leave a customer in silence
+                return
+
+            trim_history(history)
+            save_history(client, sender, history)
+            print(f"   💬 [{client['client_id']}] {reply}")
+            send_whatsapp(client, sender, reply)
+
+        except Exception as error:
+            # 🆕 The safety net: one client's problem stays inside this one message.
+            print(f"   💥 [{client['client_id']}] Unexpected error: {error}")
+            send_whatsapp(client, sender, FALLBACK_REPLY)
+
+# =====================================================================
+# 11. THE WAX SEAL CHECK
+# =====================================================================
+def signature_is_valid(req):
+    if not APP_SECRET:
+        print("⚠️ APP_SECRET is not set!")
+        return False
+    received = req.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(APP_SECRET.encode("utf-8"), req.get_data(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(received, expected)
+
+# =====================================================================
+# 12. THE EARS
+# =====================================================================
+app = Flask(__name__)
+
+
+@app.route("/")
+def home():
+    return "💬 AI assistants are awake!"
+
+
+@app.route("/health")
+def health():
+    """🆕 For UptimeRobot: says OK only if the server AND the database are working."""
+    try:
+        with db() as conn:
+            count = conn.execute("SELECT count(*) FROM clients WHERE active = true").fetchone()[0]
+        return {"status": "ok", "active_clients": count}, 200
+    except Exception as error:
+        print(f"🩺 Health check failed: {error}")
+        return {"status": "error"}, 503
+
+
+@app.route("/webhook", methods=["GET"])
+def verify():
+    if request.args.get("hub.mode") == "subscribe" and request.args.get("hub.verify_token") == VERIFY_TOKEN:
+        print("✅ Webhook verified by Meta!")
+        return request.args.get("hub.challenge"), 200
+    return "Forbidden", 403
+
+
+def start(target, *args):
+    threading.Thread(target=target, args=args).start()
+
+
+@app.route("/webhook", methods=["POST"])
+def receive():
+    if not signature_is_valid(request):
+        print("🚫 Invalid signature: not from Meta. Ignored.")
+        return "Invalid signature", 403
+
+    data = request.get_json(silent=True) or {}
+
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+
+            # 🆕 WHICH BUSINESS WAS MESSAGED?
+            number_id = value.get("metadata", {}).get("phone_number_id")
+            client = find_client(number_id)
+
+            for status in value.get("statuses", []):
+                print(f"   📬 {status.get('status')}")
+                for error in status.get("errors", []):
+                    print(f"   ❗ Error {error.get('code')}: {error.get('title')}")
+
+            if not value.get("messages"):
+                continue
+            if client is None:
+                print(f"🤷 Message for number ID {number_id}, but no active client has it. Ignored.")
+                continue
+
+            for message in value["messages"]:
+                if already_processed(message.get("id")):
+                    print("   ↩️ Duplicate envelope, skipping")
+                    continue
+
+                sender = message.get("from")
+                msg_type = message.get("type")
+                tag = client["client_id"]
+
+                if msg_type == "text":
+                    text = message["text"]["body"]
+                    print(f"\n📩 [{tag}] {sender}: {text}")
+                    start(handle_message, client, sender, text)
+
+                elif msg_type == "audio":
+                    print(f"\n🎤 [{tag}] {sender} sent a voice note")
+                    if has(client, "voice_notes"):
+                        start(handle_media, client, sender, "audio", message["audio"]["id"])
+                    else:
+                        start(send_whatsapp, client, sender, TYPE_PLEASE)
+
+                elif msg_type == "image":
+                    caption = message["image"].get("caption", "")
+                    print(f"\n📷 [{tag}] {sender} sent a photo {caption}")
+                    if has(client, "photo_to_price"):
+                        start(handle_media, client, sender, "image", message["image"]["id"], caption)
+                    elif caption:
+                        # No photo reading in this package, but we can still answer the words
+                        start(handle_message, client, sender, f"(The customer sent a photo we can't see.) {caption}")
+                    else:
+                        start(send_whatsapp, client, sender, DESCRIBE_PLEASE)
+
+                else:
+                    print(f"\n📩 [{tag}] {sender} sent a {msg_type} (not supported)")
+                    start(send_whatsapp, client, sender,
+                          "Sorry, I can't read this kind of message. Please type your question. 🙏")
+
+    return "ok", 200
+
+
+if __name__ == "__main__":
+    app.run(port=5000)
