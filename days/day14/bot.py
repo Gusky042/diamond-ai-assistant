@@ -199,6 +199,9 @@ def make_booking(client, customer_name, service, booking_date, booking_time, pho
     }
 
 
+PHOTO_GAP_SECONDS = 1.5
+
+
 def send_photos(client, kind, phone=None):
     """Send the price list picture, or the numbered work photos."""
     if not has(client, "send_photos"):
@@ -218,6 +221,8 @@ def send_photos(client, kind, phone=None):
         sent = []
         for number, photo in enumerate(media.get("work_photos", []), start=1):
             caption = f"{number}. {photo['service'].title()}"
+            if number > 1:
+                time.sleep(PHOTO_GAP_SECONDS)       # so the photos arrive in order 1, 2, 3
             if send_image(client, phone, f"{PUBLIC_BASE_URL}/static/{photo['file']}", caption):
                 sent.append({"photo_number": number, "service": photo["service"], "looks_like": photo["looks_like"]})
         return {"sent": bool(sent), "photos": sent}
@@ -313,6 +318,8 @@ Rules:
   is written in Pidgin. Judge only the latest message, not earlier ones.
 - Keep replies short: 1 to 3 sentences. Use *single stars* for bold. Never use ** or #.
 - Always answer in ONE complete message.
+- The customer may send several messages quickly; they arrive together, one per line.
+  Answer ALL of them together in ONE reply.
 """
     if has(client, "voice_notes"):
         prompt += """
@@ -330,6 +337,8 @@ Photos from customers:
   service, and say the final price is confirmed at the appointment, because detailed
   designs can cost more. If the photo is not about our services, politely say so.
 - If a photo couldn't be understood, kindly ask the customer to describe what they want.
+- If several [Photo] lines arrive together, answer about each one in the same reply,
+  numbered (Photo 1, Photo 2...), with the closest service and price for each.
 """
     if has(client, "send_photos"):
         prompt += """
@@ -640,7 +649,7 @@ def handle_media(client, sender, kind, media_id, caption=""):
     except Exception as error:
         print(f"   💥 Media error: {error}")
         text = "[Voice note] (could not be understood)" if kind == "audio" else "[Photo] (could not be understood)"
-    handle_message(client, sender, text)
+    queue_message(client, sender, text, from_media=True)
 
 # =====================================================================
 # 10. HANDLING ONE MESSAGE
@@ -686,6 +695,62 @@ def handle_message(client, sender, text):
             # 🆕 The safety net: one client's problem stays inside this one message.
             print(f"   💥 [{client['client_id']}] Unexpected error: {error}")
             send_whatsapp(client, sender, FALLBACK_REPLY)
+
+# =====================================================================
+# 10b. 🆕 WAIT AND COMBINE
+#      Customers often send several messages in a row ("Hi" / "how much" / "for acrylic",
+#      or 3 photos at once). WhatsApp delivers each one separately. Instead of 3 replies,
+#      we wait until the customer has been quiet for a few seconds, then answer once.
+# =====================================================================
+QUIET_SECONDS = 3
+_inbox = {}       # (client_id, sender) -> {"client", "texts": [...], "pending": 0, "timer"}
+_inbox_guard = threading.Lock()
+
+
+def _box(client, sender):
+    key = (client["client_id"], sender)
+    if key not in _inbox:
+        _inbox[key] = {"client": client, "texts": [], "pending": 0, "timer": None}
+    return key, _inbox[key]
+
+
+def _restart_timer(key, box):
+    if box["timer"]:
+        box["timer"].cancel()
+    box["timer"] = threading.Timer(QUIET_SECONDS, _flush, args=(key,))
+    box["timer"].start()
+
+
+def media_started(client, sender):
+    """A voice note or photo is being turned into text: don't answer until it's ready."""
+    with _inbox_guard:
+        key, box = _box(client, sender)
+        box["pending"] += 1
+        if box["timer"]:
+            box["timer"].cancel()
+
+
+def queue_message(client, sender, text, from_media=False):
+    with _inbox_guard:
+        key, box = _box(client, sender)
+        box["texts"].append(text)
+        if from_media:
+            box["pending"] -= 1
+        _restart_timer(key, box)
+
+
+def _flush(key):
+    with _inbox_guard:
+        box = _inbox.get(key)
+        if box is None:
+            return
+        if box["pending"] > 0:          # a photo/voice note is still being read: wait for it
+            box["timer"] = None
+            return
+        _inbox.pop(key)
+    texts = box["texts"]
+    if texts:
+        handle_message(box["client"], key[1], "\n".join(texts))
 
 # =====================================================================
 # 11. THE WAX SEAL CHECK
@@ -772,11 +837,12 @@ def receive():
                 if msg_type == "text":
                     text = message["text"]["body"]
                     print(f"\n📩 [{tag}] {sender}: {text}")
-                    start(handle_message, client, sender, text)
+                    queue_message(client, sender, text)
 
                 elif msg_type == "audio":
                     print(f"\n🎤 [{tag}] {sender} sent a voice note")
                     if has(client, "voice_notes"):
+                        media_started(client, sender)
                         start(handle_media, client, sender, "audio", message["audio"]["id"])
                     else:
                         start(send_whatsapp, client, sender, TYPE_PLEASE)
@@ -785,10 +851,11 @@ def receive():
                     caption = message["image"].get("caption", "")
                     print(f"\n📷 [{tag}] {sender} sent a photo {caption}")
                     if has(client, "photo_to_price"):
+                        media_started(client, sender)
                         start(handle_media, client, sender, "image", message["image"]["id"], caption)
                     elif caption:
                         # No photo reading in this package, but we can still answer the words
-                        start(handle_message, client, sender, f"(The customer sent a photo we can't see.) {caption}")
+                        queue_message(client, sender, f"(The customer sent a photo we can't see.) {caption}")
                     else:
                         start(send_whatsapp, client, sender, DESCRIBE_PLEASE)
 
