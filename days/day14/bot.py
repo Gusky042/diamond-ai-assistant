@@ -169,6 +169,28 @@ def get_price(client, service):
     return {"found": True, "service": service, "price": services[service]}
 
 
+PENDING_SECONDS = 2 * 60 * 60           # a confirmation question is valid for 2 hours
+_pending_bookings = {}                  # (client_id, phone) -> booking waiting for a "yes"
+_pending_guard = threading.Lock()
+_turns = {}                             # (client_id, phone) -> id of the customer's latest message
+
+
+def booking_key(customer_name, service, booking_date, booking_time):
+    """Details in a fixed form, so 'Saturday ' and 'saturday' count as the same."""
+    def tidy(value):
+        value = str(value).lower().replace(",", " ").replace(":00", "").replace(" pm", "pm").replace(" am", "am")
+        return " ".join(word.lstrip("0") or "0" for word in value.split())   # "05" == "5"
+    return tuple(tidy(x) for x in (customer_name, service, booking_date, booking_time))
+
+
+def new_turn(client, phone):
+    _turns[(client["client_id"], phone)] = time.time_ns()
+
+
+def current_turn(client, phone):
+    return _turns.get((client["client_id"], phone))
+
+
 def make_booking(client, customer_name, service, booking_date, booking_time, phone=None):
     service = service.strip().lower()
     services = client["services"]
@@ -190,6 +212,33 @@ def make_booking(client, customer_name, service, booking_date, booking_time, pho
         ).fetchone()
         if taken:
             return {"success": False, "message": "That time is already taken. Please choose another time."}
+
+        # 🆕 THE CONFIRMATION LOCK: the AI sometimes skips "Shall I confirm?", so the
+        #    code enforces it. The first call only remembers the booking and asks the AI
+        #    to confirm with the customer. It is saved only on a LATER message from the
+        #    customer, with exactly the same details.
+        details = booking_key(customer_name, service, booking_date, booking_time)
+        key = (client["client_id"], phone)
+        with _pending_guard:
+            pending = _pending_bookings.get(key)
+            confirmed = (
+                pending is not None
+                and pending["details"] == details
+                and pending["turn"] != current_turn(client, phone)       # customer has replied since
+                and time.time() - pending["asked_at"] < PENDING_SECONDS
+            )
+            if not confirmed:
+                _pending_bookings[key] = {"details": details, "turn": current_turn(client, phone),
+                                          "asked_at": time.time()}
+        if not confirmed:
+            return {
+                "success": False,
+                "needs_confirmation": True,
+                "message": "NOT BOOKED YET. Repeat the name, service, date and time to the customer "
+                           "and ask them to confirm. Only call make_booking again after they say yes.",
+            }
+        with _pending_guard:
+            _pending_bookings.pop(key, None)
 
         row = conn.execute(
             """INSERT INTO bookings (client_id, customer, phone, service, booking_date, booking_time)
@@ -342,7 +391,8 @@ Rules:
 - Once you have the name, service, date and time, send ONE message that repeats all
   the details and asks "Shall I confirm this booking?". Only call make_booking after
   the customer says yes to THAT message. An earlier "yes" does not count.
-- Only say a booking is confirmed if make_booking returns success: true.
+- Only say a booking is confirmed if make_booking returns success: true. If it returns
+  needs_confirmation, it is NOT booked: repeat the details and ask the customer to confirm.
 - When confirming, state the exact date (for example: Saturday, 28 November).
 - If asked about a service we don't offer, politely say we don't offer it and suggest
   our available services.
@@ -825,9 +875,12 @@ def handle_message(client, sender, text):
         try:
             if text.strip().lower() == "reset":
                 clear_history(client, sender)
+                with _pending_guard:
+                    _pending_bookings.pop((client["client_id"], sender), None)
                 send_whatsapp(client, sender, "🔄 Memory cleared. Let's start again!")
                 return
 
+            new_turn(client, sender)            # 🆕 a new message from the customer
             history = load_history(client, sender)
             history.append({"role": "user", "parts": [{"text": text}]})
             reply = get_reply(client, history, sender)
