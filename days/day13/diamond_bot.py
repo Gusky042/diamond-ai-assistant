@@ -54,7 +54,14 @@ nail_services = {
 # 🆕 Pictures Diamond can send. Put the files in a folder called "static",
 #    next to this file. Flask serves them at PUBLIC_BASE_URL/static/<file name>.
 PRICE_LIST_IMAGE = "price-list.jpg"
-WORK_PHOTOS = ["work/work1.jpg", "work/work2.jpg", "work/work3.jpg"]
+# Each work photo: (file, the service it is, a short description).
+# Diamond can't SEE these pictures, so the description is how she knows
+# what "the second one" looks like. ✏️ Confirm each line with the owner.
+WORK_PHOTOS = [
+    ("work/work1.jpg", "acrylic", "long nude acrylics with black and white French tips and small red hearts"),
+    ("work/work2.jpg", "gel polish", "long pink almond acrylics with checkered tips"),
+    ("work/work3.jpg", "nail art", "describe this photo here"),
+]
 
 # =====================================================================
 # 3. 🆕 THE DATABASE
@@ -157,11 +164,13 @@ def send_photos(kind, phone=None):
         return {"sent": ok}
 
     if kind == "work_photos":
-        sent = 0
-        for photo in WORK_PHOTOS:
-            if send_image(phone, f"{PUBLIC_BASE_URL}/static/{photo}"):
-                sent += 1
-        return {"sent": sent > 0, "photos_sent": sent}
+        sent = []
+        for number, (photo, service, description) in enumerate(WORK_PHOTOS, start=1):
+            caption = f"{number}. {service.title()}"
+            if send_image(phone, f"{PUBLIC_BASE_URL}/static/{photo}", caption):
+                sent.append({"photo_number": number, "service": service, "looks_like": description})
+        # Tell Diamond what she just sent, so "the third one" makes sense to her.
+        return {"sent": bool(sent), "photos": sent}
 
     return {"sent": False, "message": f"Unknown kind: {kind}"}
 
@@ -257,7 +266,8 @@ Rules:
 
 Voice notes and photos (🆕):
 - A message starting with [Voice note] is what the customer SAID in a voice note.
-  Treat it exactly like a typed message. Reply in Pidgin only if the voice note was in Pidgin.
+  Treat it exactly like a typed message. The language is shown in brackets, e.g. [English].
+  Reply in Pidgin only if it says [Pidgin].
 - A message starting with [Photo] describes a picture the customer sent. If it shows a
   nail style, say which of our services it looks closest to, use get_price for that
   service, and say the final price is confirmed at the appointment, because detailed
@@ -268,15 +278,35 @@ Voice notes and photos (🆕):
 - If the customer asks for the price list, the menu or all prices, use send_photos with
   price_list. If they ask to see our work or styles, use send_photos with work_photos.
   After sending, add a short friendly line and offer to book.
+- Work photos are numbered. When the customer picks one ("the third one"), use the
+  service and description that send_photos returned for that number. Never guess.
 """
 
 # =====================================================================
 # 6. THE BRAIN
 # =====================================================================
+LANGUAGE_REMINDER = (
+    "(Note from the system, not the customer: reply in the language of the customer's "
+    "message just above. Use English unless that message itself is in Pidgin. Ignore the "
+    "language of your earlier replies.)"
+)
+
+
+def with_language_reminder(history):
+    """Add a short reminder after the customer's latest message, for this call only.
+    It is NOT saved to the database. Long chats make Gemini copy its own earlier
+    replies (e.g. keep speaking Pidgin), and a reminder right at the end fixes that."""
+    if not history or not is_user_text(history[-1]):
+        return history
+    last = dict(history[-1])
+    last["parts"] = list(last["parts"]) + [{"text": LANGUAGE_REMINDER}]
+    return history[:-1] + [last]
+
+
 def call_gemini(history):
     body = {
         "systemInstruction": {"parts": [{"text": build_system_prompt()}]},
-        "contents": history,
+        "contents": with_language_reminder(history),
         "tools": tools,
     }
     wait = 2
@@ -531,8 +561,10 @@ def voice_note_to_text(file_bytes, mime):
     words = ask_gemini_about_media(
         file_bytes, mime,
         "This is a WhatsApp voice note sent to a nail salon in Nigeria. It may be in English, "
-        "Nigerian Pidgin or Igbo. Write down exactly what the person says, in the language they "
-        "used. Return only their words. If you can't hear any clear speech, return only: UNCLEAR",
+        "Nigerian Pidgin or Igbo. First write the language in brackets, exactly one of: "
+        "[English], [Pidgin] or [Igbo]. Then write exactly what the person says, in the language "
+        "they used. Nigerian-accented English is still [English]. "
+        "If you can't hear any clear speech, return only: UNCLEAR",
     )
     if not words or words.strip().upper() == "UNCLEAR":
         return "[Voice note] (could not be understood)"
