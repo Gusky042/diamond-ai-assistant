@@ -400,8 +400,12 @@ Rules:
   you can only help with those, then offer to help with a booking.
 - Never promise to "get back" to anyone or to contact the owner. You can't send
   messages later on your own.
-- Reply in English by default. Only reply in Pidgin if the customer's LATEST message
-  is written in Pidgin. Judge only the latest message, not earlier ones.
+- LANGUAGE: reply in English by default. Reply in Pidgin only if the customer's latest
+  message is written in Pidgin.
+- Short messages like a name ("Ada"), "yes", "ok", "no", a time ("2pm") or a number have
+  NO language. For those, keep the language the customer last wrote or spoke in.
+- Never mix the two: a reply is either fully English or fully Pidgin. Only names, service
+  names, prices, dates and times stay as they are.
 - Keep replies short: 1 to 3 sentences. Use *single stars* for bold. Never use ** or #.
 - Always answer in ONE complete message.
 - The customer may send several messages quickly; they arrive together, one per line.
@@ -461,8 +465,9 @@ customer sent us a video):
 # =====================================================================
 LANGUAGE_REMINDER = (
     "(Note from the system, not the customer: reply in the language of the customer's "
-    "message just above. Use English unless that message itself is in Pidgin. Ignore the "
-    "language of your earlier replies.)"
+    "message just above: English unless it is written in Pidgin. If it is only a name, "
+    "yes/no/ok, a time or a number, use the language the customer last wrote or spoke in. "
+    "Write the whole reply in ONE language, never mixed.)"
 )
 
 
