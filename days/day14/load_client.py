@@ -66,6 +66,9 @@ def check_card(card):
     if card["package"] not in PACKAGES:
         problems.append(f'package must be one of {PACKAGES}, not "{card["package"]}"')
 
+    if "style_hints" in card and not isinstance(card["style_hints"], str):
+        problems.append('style_hints must be one piece of text in quotes')
+
     for addon in card.get("addons", []):
         if addon not in ADDONS:
             problems.append(f'unknown add-on "{addon}". Choose from {ADDONS}')

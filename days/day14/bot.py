@@ -331,6 +331,7 @@ You are an AI assistant (a virtual receptionist). If someone asks what you are, 
 
 Services we offer: {service_names}.
 Opening hours: {b['hours_text']}
+{("How we match a style to a service: " + client["style_hints"]) if client.get("style_hints") else ""}
 
 Rules:
 - To tell a customer any price, ALWAYS use the get_price tool. Never guess a price.
@@ -739,12 +740,19 @@ def photo_to_text(client, file_bytes, mime, caption=""):
         f"A customer sent this photo to a {kind}. Our services are: {service_names}. "
         "In one or two short sentences: describe what the photo shows (style, shape, length, "
         "colour, design) and name the ONE service from our list it is closest to. "
-        "If it has nothing to do with our services, just say what it shows. Do not mention any prices.",
+        "If it has nothing to do with our services, just say what it shows. Do not mention any prices."
+        + style_hints_line(client),
     )
     text = f"[Photo] {description}" if description else "[Photo] (could not be understood)"
     if caption:
         text += f' The customer also wrote: "{caption}"'
     return text
+
+
+def style_hints_line(client):
+    """🆕 The salon's own rules for matching a style to a service (from the card)."""
+    hints = client.get("style_hints")
+    return f" Use the salon's own rules to choose the service: {hints}" if hints else ""
 
 
 def video_to_text(client, file_bytes, mime, caption=""):
@@ -757,7 +765,8 @@ def video_to_text(client, file_bytes, mime, caption=""):
         "In two or three short sentences: describe the style shown (shape, length, colour, design) "
         "and name the ONE service from our list it is closest to. If the person speaks, write what "
         "they say (English, Pidgin or Igbo) after 'The person says:'. If it has nothing to do with "
-        "our services, just say what it shows. Do not mention any prices.",
+        "our services, just say what it shows. Do not mention any prices."
+        + style_hints_line(client),
     )
     text = f"[Video] {description}" if description else "[Video] (could not be understood)"
     if caption:
