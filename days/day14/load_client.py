@@ -26,6 +26,7 @@ load_dotenv()                                   # reads DATABASE_URL from your .
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 PACKAGES = ("starter", "standard", "pro")
+ADDONS = ("video_reading",)
 
 
 # ---------------------------------------------------------------------
@@ -65,6 +66,10 @@ def check_card(card):
     if card["package"] not in PACKAGES:
         problems.append(f'package must be one of {PACKAGES}, not "{card["package"]}"')
 
+    for addon in card.get("addons", []):
+        if addon not in ADDONS:
+            problems.append(f'unknown add-on "{addon}". Choose from {ADDONS}')
+
     number_id = str(card["whatsapp"].get("phone_number_id", ""))
     if not number_id.isdigit():
         problems.append(f'whatsapp.phone_number_id must be only digits, not "{number_id}"')
@@ -94,6 +99,12 @@ def check_card(card):
             problems.append(f'work photo {i}: service "{photo.get("service")}" is not in services')
         if "describe this photo" in photo.get("looks_like", ""):
             problems.append(f'work photo {i}: write a real description in "looks_like"')
+
+    for i, video in enumerate(card.get("media", {}).get("videos", []), start=1):
+        if not str(video.get("file", "")).lower().endswith(".mp4"):
+            problems.append(f'video {i}: file must be an .mp4')
+        if not video.get("about"):
+            problems.append(f'video {i}: write what the video shows in "about"')
 
     return problems
 
@@ -165,7 +176,8 @@ def main():
             sys.exit(1)
 
         save_card(conn, card)
-        print(f"✅ Saved {card['business']['name']} ({card['package']} package)\n")
+        extras = f" + {', '.join(card.get('addons', []))}" if card.get("addons") else ""
+        print(f"✅ Saved {card['business']['name']} ({card['package']} package{extras})\n")
         list_clients(conn)
 
 

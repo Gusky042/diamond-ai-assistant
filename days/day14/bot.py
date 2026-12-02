@@ -40,6 +40,8 @@ PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 GEMINI_HEADERS = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
+GEMINI_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+GEMINI_FILES_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 WA_VERSION = "v25.0"
 GRAPH_URL = f"https://graph.facebook.com/{WA_VERSION}"
@@ -53,10 +55,18 @@ FEATURES = {
     "pro":      {"voice_notes", "send_photos", "photo_to_price"},
 }
 
+# 🆕 ADD-ONS: extras a client pays for separately, on top of any package.
+#    In the card: "addons": ["video_reading"]
+ADDONS = {
+    "video_reading": {"video_to_text"},     # Diamond watches customer videos (costs more AI)
+}
+
 
 def has(client, feature):
-    """Does this client's package include this feature?"""
-    return feature in FEATURES.get(client["package"], set())
+    """Does this client's package, or one of their add-ons, include this feature?"""
+    if feature in FEATURES.get(client["package"], set()):
+        return True
+    return any(feature in ADDONS.get(addon, set()) for addon in client.get("addons", []))
 
 # =====================================================================
 # 2. THE DATABASE
@@ -230,10 +240,24 @@ def send_photos(client, kind, phone=None):
     return {"sent": False, "message": f"Unknown kind: {kind}"}
 
 
+def send_video(client, video_number, phone=None):
+    """🆕 Send ONE of the salon's videos. Only used when the customer ASKS for a video."""
+    if not has(client, "send_photos"):
+        return {"sent": False, "message": "Videos are not part of this package."}
+    videos = client.get("media", {}).get("videos", [])
+    try:
+        video = videos[int(video_number) - 1]
+    except (ValueError, IndexError):
+        return {"sent": False, "message": f"There is no video number {video_number}."}
+    ok = send_video_file(client, phone, f"{PUBLIC_BASE_URL}/static/{video['file']}")
+    return {"sent": ok, "video": video["about"]}
+
+
 available_functions = {
     "get_price": get_price,
     "make_booking": make_booking,
     "send_photos": send_photos,
+    "send_video": send_video,
 }
 
 
@@ -276,6 +300,17 @@ def build_tools(client):
                              "description": "price_list for the menu picture, work_photos for pictures of past work"}
                 },
                 "required": ["kind"],
+            },
+        })
+    if has(client, "send_photos") and client.get("media", {}).get("videos"):
+        declarations.append({
+            "name": "send_video",
+            "description": "Send ONE of our videos. Only use this when the customer ASKS for a video "
+                           "(or asks how to find us and we have a directions video).",
+            "parameters": {
+                "type": "object",
+                "properties": {"video_number": {"type": "integer", "description": "The number from the list of our videos"}},
+                "required": ["video_number"],
             },
         })
     return [{"functionDeclarations": declarations}]
@@ -340,6 +375,16 @@ Photos from customers:
 - If several [Photo] lines arrive together, answer about each one in the same reply,
   numbered (Photo 1, Photo 2...), with the closest service and price for each.
 """
+    if has(client, "video_to_text"):
+        prompt += """
+Videos from customers:
+- A message starting with [Video] describes a video the customer sent (what it shows,
+  and anything the person says in it). Treat it like a [Photo]: name the closest
+  service, use get_price, and say the final price is confirmed at the appointment.
+  If the person speaks in the video, answer what they said too.
+- Reply in TEXT. Do NOT send a video back unless the customer asks for one.
+- If a video couldn't be understood, kindly ask for a screenshot or a short description.
+"""
     if has(client, "send_photos"):
         prompt += """
 Sending pictures:
@@ -348,6 +393,15 @@ Sending pictures:
   After sending, add a short friendly line and offer to book.
 - Work photos are numbered. When the customer picks one ("the third one"), use the
   service and description that send_photos returned for that number. Never guess.
+"""
+        videos = client.get("media", {}).get("videos", [])
+        if videos:
+            listed = "\n".join(f"  {i}. {v['about']}" for i, v in enumerate(videos, start=1))
+            prompt += f"""
+Our videos (send with send_video ONLY when the customer asks for a video, or asks how
+to find us and one of these is a directions video; never send one just because the
+customer sent us a video):
+{listed}
 """
     return prompt
 
@@ -415,7 +469,7 @@ def get_reply(client, history, customer_phone):
         for call in function_calls:
             name = call["name"]
             args = dict(call.get("args", {}))
-            if name in ("make_booking", "send_photos"):
+            if name in ("make_booking", "send_photos", "send_video"):
                 args["phone"] = customer_phone          # trusted data from WhatsApp
             print(f"   🔧 [{client['client_id']}] {name} {args}")
 
@@ -524,6 +578,15 @@ def send_image(client, to, image_url, caption=None):
     })
 
 
+def send_video_file(client, to, video_url, caption=None):
+    video = {"link": video_url}
+    if caption:
+        video["caption"] = caption
+    return post_to_whatsapp(client, {
+        "messaging_product": "whatsapp", "to": to, "type": "video", "video": video,
+    })
+
+
 def send_owner_alert(client, customer, service, when, customer_phone):
     owner = client.get("owner_phone")
     if not owner:
@@ -574,11 +637,64 @@ def download_media(client, media_id):
         return None, None
 
 
+INLINE_LIMIT_BYTES = 12 * 1024 * 1024    # bigger files go through Gemini's file upload
+
+
+def upload_to_gemini(file_bytes, mime):
+    """🆕 For big files (long videos): upload to Gemini's file storage, wait until it's
+    ready, and return its address. Gemini deletes these files by itself after 48 hours."""
+    start = requests.post(
+        GEMINI_UPLOAD_URL,
+        headers={
+            "x-goog-api-key": GEMINI_API_KEY,
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(file_bytes)),
+            "X-Goog-Upload-Header-Content-Type": mime,
+            "Content-Type": "application/json",
+        },
+        json={"file": {"display_name": "customer-media"}},
+        timeout=(10, 30),
+    )
+    upload_url = start.headers.get("x-goog-upload-url")
+    if start.status_code != 200 or not upload_url:
+        print(f"   ❌ Gemini upload start error {start.status_code}: {start.text}")
+        return None
+    done = requests.post(
+        upload_url,
+        headers={"X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize",
+                 "Content-Length": str(len(file_bytes))},
+        data=file_bytes,
+        timeout=(10, 120),
+    )
+    if done.status_code != 200:
+        print(f"   ❌ Gemini upload error {done.status_code}: {done.text}")
+        return None
+    file = done.json()["file"]
+    for _ in range(30):                   # videos need a moment to be processed
+        if file.get("state") == "ACTIVE":
+            return file["uri"]
+        if file.get("state") == "FAILED":
+            print("   ❌ Gemini could not process the file.")
+            return None
+        time.sleep(2)
+        check = requests.get(f"{GEMINI_FILES_URL}/{file['name']}",
+                             headers={"x-goog-api-key": GEMINI_API_KEY}, timeout=(10, 30))
+        if check.status_code == 200:
+            file = check.json()
+    print("   ❌ Gemini took too long to process the file.")
+    return None
+
+
 def ask_gemini_about_media(file_bytes, mime, instruction):
-    body = {"contents": [{"role": "user", "parts": [
-        {"inlineData": {"mimeType": mime, "data": base64.b64encode(file_bytes).decode("ascii")}},
-        {"text": instruction},
-    ]}]}
+    if len(file_bytes) <= INLINE_LIMIT_BYTES:
+        media_part = {"inlineData": {"mimeType": mime, "data": base64.b64encode(file_bytes).decode("ascii")}}
+    else:
+        uri = upload_to_gemini(file_bytes, mime)
+        if uri is None:
+            return None
+        media_part = {"fileData": {"mimeType": mime, "fileUri": uri}}
+    body = {"contents": [{"role": "user", "parts": [media_part, {"text": instruction}]}]}
     wait = 2
     for attempt in range(1, 4):
         try:
@@ -631,24 +747,49 @@ def photo_to_text(client, file_bytes, mime, caption=""):
     return text
 
 
+def video_to_text(client, file_bytes, mime, caption=""):
+    """🆕 Gemini WATCHES the video (about 1 picture per second) and LISTENS to its sound."""
+    kind = client["business"].get("type", "business")
+    service_names = ", ".join(client["services"])
+    description = ask_gemini_about_media(
+        file_bytes, mime,
+        f"A customer sent this video to a {kind} in Nigeria. Our services are: {service_names}. "
+        "In two or three short sentences: describe the style shown (shape, length, colour, design) "
+        "and name the ONE service from our list it is closest to. If the person speaks, write what "
+        "they say (English, Pidgin or Igbo) after 'The person says:'. If it has nothing to do with "
+        "our services, just say what it shows. Do not mention any prices.",
+    )
+    text = f"[Video] {description}" if description else "[Video] (could not be understood)"
+    if caption:
+        text += f' The customer also wrote: "{caption}"'
+    return text
+
+
 # 🆕 What a customer gets when their business's package doesn't include a feature
 TYPE_PLEASE = "Sorry, I can only read typed messages. Please type your question and I'll help right away. 🙏"
 DESCRIBE_PLEASE = "Thanks for the photo! I can't look at pictures, so please type the service or style you want and I'll help. 🙏"
+VIDEO_PLEASE = "Thanks for the video! I can't watch videos, so please type the service or style you want and I'll help. 🙏"
+
+
+MEDIA_LABEL = {"audio": "Voice note", "image": "Photo", "video": "Video"}
 
 
 def handle_media(client, sender, kind, media_id, caption=""):
+    failed = f"[{MEDIA_LABEL[kind]}] (could not be understood)"
     try:
         file_bytes, mime = download_media(client, media_id)
         if file_bytes is None:
-            text = f"[{'Voice note' if kind == 'audio' else 'Photo'}] (could not be understood)"
+            text = failed
         elif kind == "audio":
             text = voice_note_to_text(client, file_bytes, mime)
+        elif kind == "video":
+            text = video_to_text(client, file_bytes, mime, caption)
         else:
             text = photo_to_text(client, file_bytes, mime, caption)
-        print(f"   🎧📷 Understood as: {text}")
+        print(f"   🎧📷🎬 Understood as: {text}")
     except Exception as error:
         print(f"   💥 Media error: {error}")
-        text = "[Voice note] (could not be understood)" if kind == "audio" else "[Photo] (could not be understood)"
+        text = failed
     queue_message(client, sender, text, from_media=True)
 
 # =====================================================================
@@ -858,6 +999,17 @@ def receive():
                         queue_message(client, sender, f"(The customer sent a photo we can't see.) {caption}")
                     else:
                         start(send_whatsapp, client, sender, DESCRIBE_PLEASE)
+
+                elif msg_type == "video":                     # 🆕 customer videos
+                    caption = message["video"].get("caption", "")
+                    print(f"\n🎬 [{tag}] {sender} sent a video {caption}")
+                    if has(client, "video_to_text"):
+                        media_started(client, sender)
+                        start(handle_media, client, sender, "video", message["video"]["id"], caption)
+                    elif caption:
+                        queue_message(client, sender, f"(The customer sent a video we can't watch.) {caption}")
+                    else:
+                        start(send_whatsapp, client, sender, VIDEO_PLEASE)
 
                 else:
                     print(f"\n📩 [{tag}] {sender} sent a {msg_type} (not supported)")
